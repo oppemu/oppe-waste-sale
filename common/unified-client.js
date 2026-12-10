@@ -58,6 +58,7 @@
     pending.delete(m.id); clearTimeout(job.timer);
     if (!m.response || m.response.ok !== true) {
       const info = m.response && m.response.error;
+      if(['TARGET_CHANGED','IDENTITY_CHANGED','ACCESS_DENIED','CONFIG_CHANGED','SETUP_ERROR'].includes(info?.code))clearPreflight();
       job.reject(error(typeof info === 'string' ? info : info && info.message || 'บันทึกไม่สำเร็จ', info && info.code || 'SERVER_REJECTED'));
     } else job.resolve(m.response.result);
   });
@@ -71,7 +72,7 @@
     return getReady().then(() => new Promise((resolve, reject) => {
       if(expectedEndpoint && (endpoint()!==expectedEndpoint || transportEndpoint!==expectedEndpoint)){reject(error('ลิงก์เปลี่ยนระหว่างตรวจบัญชี ยังไม่ได้ส่งข้อมูล กรุณาตรวจลิงก์เดิม','CONFIG_CHANGED'));return;}
       const id = uid();
-      const timer = setTimeout(() => { pending.delete(id); reject(error('ยังยืนยันผลไม่ได้ กรุณาลองส่งรายการเดิมอีกครั้ง ระบบจะตรวจไม่ให้บันทึกซ้ำ', 'OUTCOME_UNCERTAIN')); }, waitMs);
+      const timer = setTimeout(() => { pending.delete(id); clearPreflight(); reject(error('ยังยืนยันผลไม่ได้ กรุณาลองส่งรายการเดิมอีกครั้ง ระบบจะตรวจไม่ให้บันทึกซ้ำ', 'OUTCOME_UNCERTAIN')); }, waitMs);
       pending.set(id, {resolve, reject, timer});
       peer.postMessage({type:'mu:request', channel, id, request:req}, peerOrigin);
     }));
@@ -102,6 +103,31 @@
     if(typeof info.email!=='string'||!info.email)throw error('ยืนยันบัญชีผู้ส่งไม่ได้','ACCESS_DENIED');
     return info;
   }
+  // Reuse only read-only checks for the exact verified relay and profile generation.
+  // Every mutation still carries expectedActor/expectedSpreadsheetId to the server.
+  const PREFLIGHT_TTL=15000;
+  let preflight=null, checking=null, preflightEpoch=0;
+  function clearPreflight(){preflight=null;checking=null;preflightEpoch++;}
+  async function verifiedTarget(expectedEndpoint){
+    const startEpoch=preflightEpoch, url=endpoint();
+    if(expectedEndpoint&&expectedEndpoint!==url)throw error('ลิงก์ปลายทางเปลี่ยน ยังไม่ได้ส่งข้อมูล','CONFIG_CHANGED');
+    if(root.navigator?.onLine===false)throw error('ยังไม่ได้เชื่อมต่ออินเทอร์เน็ต ข้อมูลยังอยู่ในฟอร์ม','OFFLINE');
+    await getReady();
+    const valid=()=>startEpoch===preflightEpoch&&endpoint()===url&&transportEndpoint===url&&channel===relay&&peer===source&&root.navigator?.onLine!==false;
+    const relay=channel, source=peer;
+    if(!valid())throw error('การเชื่อมต่อเปลี่ยน กรุณากดส่งใหม่','CONFIG_CHANGED');
+    const key=JSON.stringify([url,relay,startEpoch]), now=Date.now();
+    if(preflight?.key===key&&now>=preflight.at&&now-preflight.at<PREFLIGHT_TTL)return preflight.value;
+    if(checking?.key===key)return checking.job;
+    const job=connectionInfo(url).then(info=>{
+      if(!valid())throw error('การเชื่อมต่อเปลี่ยน ยังไม่ได้ส่งข้อมูล','CONFIG_CHANGED');
+      const value=Object.freeze(info);
+      preflight={key,at:Date.now(),value};
+      return value;
+    }).finally(()=>{if(checking?.job===job)checking=null;});
+    checking={key,job};
+    return job;
+  }
   // ใบรับรองรุ่นก่อนอ่านได้เฉพาะเมื่อผู้ใช้ส่งข้อมูลเดิมเอง ไม่ใช้สร้างงานอัตโนมัติ
   let resultPopup=null,diagnosticPromise;
   // ไม่เปิดหน้าหมุนหรือ modal ขวางฟอร์มระหว่างส่ง แสดงผลเมื่อทราบจริงเท่านั้น
@@ -131,6 +157,7 @@
     if(diagnosticPromise)return diagnosticPromise;
     diagnosticPromise=(async()=>{
       if(!pending.size&&peer){if(frame)frame.remove();frame=null;peer=null;peerOrigin='';readyPromise=null;}
+      clearPreflight();
       try{const info=await connectionInfo();notice('diagnostic-result','เชื่อมต่อรุ่น '+String(info.version||'ไม่ทราบรุ่น')+' · ฐานข้อมูลตรงกัน · '+info.email);return info;}
       catch(e){notice('diagnostic-result','ตรวจไม่ผ่าน ['+(e.code||'ERROR')+'] '+e.message);throw e;}
     })().finally(()=>{diagnosticPromise=null;});return diagnosticPromise;
@@ -142,7 +169,6 @@
     const button=document.createElement('button');button.id='mu-diagnose-connection';button.type='button';button.className='button';button.textContent='ตรวจการเชื่อมต่อ';button.onclick=()=>diagnoseConnection().catch(()=>{});anchor.after(button);
   }
   // เศษอาหาร 10 จุดเก็บเฉพาะลายนิ้วมือและรหัสกันซ้ำในแท็บ ไม่เก็บข้อมูลหรือรูป
-  let lastVerified=null;
   const activeSubmissions=new Map(), attemptIds=new Map();
   function optionalFood(body){
     return body.action==='saveRecord'&&body.module==='food'&&Array.isArray(body.payload?.locations)&&body.payload.locations.length===10;
@@ -171,13 +197,14 @@
     let job;
     try{
       if(root.navigator&&root.navigator.onLine===false)throw error('ยังไม่ได้เชื่อมต่ออินเทอร์เน็ต ข้อมูลยังอยู่ในฟอร์ม','OFFLINE');
-      const url=endpoint(),who=await connectionInfo(url);
+      const url=endpoint(),who=await verifiedTarget(url), gen=preflightEpoch;
       const key=await digest({spreadsheetId:who.spreadsheetId,actor:who.email,body});
       const slot=(optionalFood(body)||body.action==='landscapeDailySubmit')?'mu-'+(optionalFood(body)?'food':'daily')+'-attempt-v1:'+await digest({url,key}):null;
       // ส่งซ้ำด้วยข้อมูลเดิมใช้รหัสเดิม ไม่ส่งเอง; ฟอร์มเศษอาหารคงรหัสเมื่อรีเฟรชแท็บเดิม
       const requestId=attemptIds.get(key)||(slot&&foodAttemptId(slot))||uid();attemptIds.set(key,requestId);
       if(slot)foodAttemptId(slot,requestId);
       job={key,requestId,endpoint:url,actor:who.email,spreadsheetId:who.spreadsheetId};
+      if(gen!==preflightEpoch)throw error('บัญชีหรือการเชื่อมต่อเปลี่ยน ยังไม่ได้ส่งข้อมูล','CONFIG_CHANGED');
       const result=verifyResult(job,await request({...body,requestId,expectedActor:who.email,expectedSpreadsheetId:who.spreadsheetId},url),body);
       attemptIds.delete(key);if(slot)foodAttemptId(slot,null);notice('confirmed','ส่งสำเร็จ',result.id);
       if(root.dispatchEvent&&root.Event)root.dispatchEvent(new root.Event('mu:data-changed'));
@@ -208,8 +235,8 @@
     return mutation({action:'treeReportSubmit',payload});
   }
   // อุ่นช่องเชื่อมต่อแบบอ่านอย่างเดียว ไม่ส่งรายการใดขณะเปิดหน้า
-  function warmIdentity(){if(root.parent!==root||root.navigator&&root.navigator.onLine===false)return;let url;try{url=endpoint();}catch(_){return;}connectionInfo(url).then(who=>{lastVerified={...who,endpoint:url,at:Date.now()};}).catch(()=>{});}
-  if(root.document){root.document.addEventListener('DOMContentLoaded',warmIdentity);root.addEventListener('online',warmIdentity);}
+  function warmIdentity(){if(root.parent!==root||root.navigator&&root.navigator.onLine===false)return;let url;try{url=endpoint();}catch(_){return;}verifiedTarget(url).catch(()=>{});}
+  if(root.document){root.document.addEventListener('DOMContentLoaded',warmIdentity);root.addEventListener('online',()=>{clearPreflight();warmIdentity();});root.addEventListener('offline',clearPreflight);root.addEventListener('mu:profile-changed',()=>{clearPreflight();warmIdentity();});root.addEventListener('pageshow',e=>{if(e.persisted){clearPreflight();warmIdentity();}});}
   // รองรับเฉพาะ .xls จากระบบธนาคารขยะตามขนาดกำหนด ไม่ใช่ .xlsx ทั่วไป
   async function importExcel(file){
     if(root.parent!==root){try{if(root.parent.location.origin===location.origin&&root.parent.UnifiedApi)return root.parent.UnifiedApi.importExcel(file);}catch(_) {}}
@@ -220,7 +247,7 @@
     const selected=profile&&{name:String(profile.name||'').trim(),email:String(profile.email||'').trim(),source:profile.source||'staff'};
     if(!selected||!selected.name||(selected.source!=='public-name'&&!selected.email))throw error('เข้าสู่ระบบด้วยชื่อของคุณก่อนนำเข้า','REPORTER_REQUIRED');
     const url=endpoint();
-    const [who,bytes]=await Promise.all([connectionInfo(url),readFile(file)]);
+    const [who,bytes]=await Promise.all([verifiedTarget(url),readFile(file)]);
     const requestId='BANKFILE-'+await digest(bytes.base64),current=root.HubSelectedProfile?.get();
     if(!current||String(current.name||'').trim()!==selected.name||String(current.email||'').trim()!==selected.email||(current.source||'staff')!==selected.source)throw error('ชื่อผู้บันทึกเปลี่ยนระหว่างเตรียมไฟล์ กรุณาเลือกไฟล์ใหม่','REPORTER_CHANGED');
     // แยกคำขอที่กำลังส่งตามผู้บันทึก โดยไม่เปลี่ยนกติกาตรวจไฟล์ซ้ำของระบบ
@@ -242,5 +269,5 @@
       try{reader.readAsDataURL(file);}catch(e){finish(e);}
     });
   }
-  root.UnifiedApi=Object.freeze({verifyAccess:connectionInfo,request,save,treeReport,landscapeDaily:payload=>mutation({action:'landscapeDailySubmit',payload}),importExcel,readFile,connect:getReady,endpoint,diagnoseConnection,submissionStatus:notice});
+  root.UnifiedApi=Object.freeze({verifyAccess:verifiedTarget,request,save,treeReport,landscapeDaily:payload=>mutation({action:'landscapeDailySubmit',payload}),importExcel,readFile,connect:getReady,endpoint,diagnoseConnection,submissionStatus:notice});
 })(window);
